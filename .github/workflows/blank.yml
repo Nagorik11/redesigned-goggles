@@ -1,0 +1,77 @@
+name: dorks
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'Tipo de búsqueda'
+        type: choice
+        options: [phone, name]
+        default: phone
+      valor:
+        description: 'Número (912345678) o nombre completo'
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: dorks-${{ inputs.valor }}
+  cancel-in-progress: false
+
+jobs:
+  buscar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validar entrada
+        env:
+          MODO: ${{ inputs.modo }}
+          VALOR: ${{ inputs.valor }}
+        run: |
+          if [ "$MODO" = phone ]; then
+            echo "$VALOR" | grep -qE '^(\+?56)?[[:space:]]?9[[:space:]]?[0-9]{4}[[:space:]]?[0-9]{4}$' \
+              || { echo "número inválido: $VALOR" >&2; exit 1; }
+          else
+            [ "${#VALOR}" -ge 5 ] || { echo "nombre demasiado corto" >&2; exit 1; }
+          fi
+
+      - name: Ejecutar dorks
+        env:
+          CSE_KEY: ${{ secrets.GOOGLE_CSE_KEY }}
+          CSE_CX: ${{ secrets.GOOGLE_CSE_CX }}
+          MODO: ${{ inputs.modo }}
+          VALOR: ${{ inputs.valor }}
+        run: |
+          MOTOR=ddg
+          [ -n "${CSE_KEY:-}" ] && [ -n "${CSE_CX:-}" ] && MOTOR=cse
+          echo "motor: $MOTOR" >> "$GITHUB_STEP_SUMMARY"
+          chmod +x scripts/dorks.sh
+          scripts/dorks.sh -"${MODO:0:1}" "$VALOR" --engine "$MOTOR" --fetch -o salida.json
+
+      - name: Resumen
+        if: always()
+        run: |
+          [ -s salida.json ] || { echo "sin salida" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          VACIAS=$(jq '[.resultados[]? | select((.urls|length)==0)] | length' salida.json)
+          CON=$(jq '[.resultados[]? | .urls | length] | add // 0' salida.json)
+          {
+            echo "### ${{ inputs.modo }}: ${{ inputs.valor }}"
+            echo "- consultas: $(jq '.consultas|length' salida.json)"
+            echo "- URLs encontradas: $CON"
+            echo "- consultas sin resultados: $VACIAS"
+            if [ "$VACIAS" -gt 20 ]; then
+              echo "- ⚠️ muchas vacías: probable bloqueo del motor"
+            fi
+            echo '```'
+            jq -r '.resultados[]? | select((.urls|length)>0) | .consulta.query' salida.json | head -15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dorks-${{ inputs.modo }}-${{ github.run_number }}
+          path: salida.json
+          retention-days: 30
+          if-no-files-found: warn
