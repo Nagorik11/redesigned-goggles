@@ -1,0 +1,51 @@
+name: recon
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: 'Dominio objetivo (ej: ejemplo.cl)'
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: recon
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Instalar herramientas
+        run: |
+          go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+          go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+          go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+          echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: Subdominios desde Certificate Transparency
+        run: |
+          curl -s "https://crt.sh/?q=%25.${{ inputs.domain }}&output=json" \
+            | jq -r '.[].name_value' | tr ',' '\n' | sort -u > subs.txt
+          subfinder -d ${{ inputs.domain }} -all -silent >> subs.txt
+          sort -u -o subs.txt subs.txt
+
+      - name: Sondear
+        run: httpx -l subs.txt -silent -status-code -title -tech-detect -o urls.txt
+
+      - name: Plantillas de exposición
+        run: nuclei -l urls.txt -severity critical,high,medium -rate-limit 40 -o hallazgos.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recon-${{ inputs.domain }}
+          path: |
+            subs.txt
+            urls.txt
+            hallazgos.txt
